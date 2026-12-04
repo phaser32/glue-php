@@ -1,0 +1,149 @@
+# GLUE PHP (`glue-php`)
+
+**GLUE PHP** is a lightweight, zero-external-dependency PHP library implementing the **GLUE Binary Format v1.0** (`.glue`) container specification. Inspired by IBM VSAM record/index concepts and designed for single-file portability, it provides deterministic random access, in-place free-space reuse, optional payload integrity verification, and crash-safe metadata commits.
+
+## Key Features
+
+- **Single-File Binary Container (`.glue`)**: Stores metadata, 8-byte aligned records, keys, index entries, free-space tracking, and a commit footer inside a single portable file.
+- **Zero Heavy Dependencies**: Requires only PHP `^8.1` with standard `ext-hash` (`fnv1a64`) and `ext-zlib` (`crc32`) — ideal for shared hosting, CLI tools, asset bundles, and embedded/local data stores.
+- **Random Access & Mutable Operations**: Supports adding, reading, updating, deleting, listing keys, checking existence, and safely extracting active entries without rewriting the whole archive on every change.
+- **Best-Fit Free-Space Map & Coalescing**: Reclaims space from deleted or shrunk records using best-fit allocation and merges adjacent free blocks to curb internal fragmentation.
+- **Copy-on-Write Index Commits & Crash Recovery**: Transitions the commit footer through `DIRTY` and `CLEAN` states with index and payload checksum verification, automatically recovering dirty state when opened in read-write mode.
+- **Built-in MIME Type Registry & Auto-Detection**: Includes standard MIME mappings, signature-based content detection, and custom type registration.
+
+## Why GLUE?
+
+| Capability | `.tar` | `.zip` | SQLite / DB-Backed (e.g., Barecat) | GLUE v1.0 (`glue-php`) |
+| :--- | :--- | :--- | :--- | :--- |
+| Single portable file | Yes | Yes | Yes (DB file + blobs) | Yes (`.glue`) |
+| Direct indexed lookup | No (sequential scan) | Via central directory | Via SQL / B-tree | Yes (in-memory index from disk) |
+| Delete / Update without full archive rewrite | No | Poor / entry rewrite | Yes | Yes (free-space map + `optimize()`) |
+| External database / extra extensions | None | `ext-zip` / `zlib` | SQLite / DB engine | None (`ext-hash`, `ext-zlib`) |
+| Crash-safe footer state (`CLEAN` / `DIRTY`) | No | No | Engine-dependent | Yes |
+
+## Requirements
+
+- **PHP**: `^8.1`
+- **Extensions**: `ext-hash`, `ext-zlib`
+- **Development / Testing**: PHPUnit (`^10.0 || ^11.0`) via Composer
+
+## Installation
+
+Install via Composer:
+
+```bash
+composer require phaserdesign/glue-php
+```
+
+Clone for local development and run the test suite:
+
+```bash
+git clone https://github.com/phaserdesign/glue-php.git
+cd glue-php
+composer install
+composer test
+```
+
+## Quick Start
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Glue\GlueContainer;
+use Glue\MimeTypes;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$containerPath = __DIR__ . '/assets.glue';
+
+// Create a new GLUE container
+$container = GlueContainer::create($containerPath);
+
+// Add objects (explicit MIME code or automatic detection)
+$container->add('config/app.json', json_encode(['env' => 'production']), MimeTypes::APPLICATION_JSON);
+$container->add('images/avatar.png', $pngBinaryBytes);
+
+// Read an object with FNV-1a 64-bit checksum verification
+$entry = $container->read('config/app.json', true);
+echo $entry['data'];
+
+// Update an existing object
+$container->update('config/app.json', json_encode(['env' => 'staging']));
+
+// Delete an object (marks record and registers free space)
+$container->delete('images/avatar.png');
+
+// Check fragmentation and compact when needed
+$stats = $container->stats();
+if ($container->needsOptimize(0.25)) {
+    $container->optimize();
+}
+
+// Safely extract all active entries to a directory
+$container->extract(__DIR__ . '/extracted');
+
+$container->close();
+```
+
+## Binary Layout Overview
+
+A `.glue` v1.0 container is structured sequentially as:
+
+```text
++-------------------------------------------------------------------+
+| Fixed Header (64 bytes)                                           |
++-------------------------------------------------------------------+
+| Data Area (8-byte aligned REC1 records + padded payloads)         |
++-------------------------------------------------------------------+
+| Key Store (UTF-8 key strings)                                     |
++-------------------------------------------------------------------+
+| Index Area (64-byte fixed metadata entries)                       |
++-------------------------------------------------------------------+
+| Free-Space Map (16-byte offset/size entries for available holes)  |
++-------------------------------------------------------------------+
+| Commit Footer (32 bytes: checksum, CLEAN/DIRTY state, magic)      |
++-------------------------------------------------------------------+
+```
+
+For full byte-level offsets, field types, and recovery rules, see [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md).
+
+## Benchmarks & Cross-Language Verification
+
+The `benchmarks/bench_verify.php` script measures read-only open time and full integrity verification in PHP against containers produced by the Python benchmark suite (`glue-python/benchmarks/bench_rag.py`).
+
+### Suggested Repository Layout Addition
+
+```text
+glue-php/
+├── benchmarks/
+│   └── bench_verify.php
+```
+
+### How to Run
+
+1. Generate the benchmark fixtures and `general_manifest.json` using `glue-python`:
+
+```bash
+python3 glue-python/benchmarks/bench_rag.py --items 500 --chunks 1000 --seed 42 --out-dir /tmp/glue-rag-bench
+```
+
+2. Run the PHP verification and timing script against the generated directory:
+
+```bash
+php benchmarks/bench_verify.php --dir /tmp/glue-rag-bench --iterations 5 --report /tmp/glue-rag-bench/php_report.json
+```
+
+### Options
+
+- `--dir <path>`: Directory containing `general.glue`, `general_manifest.json`, and optional `rag_corpus.glue` (default: `/tmp/glue-rag-bench`).
+- `--iterations <n>`: Number of full open-and-verify cycles used to compute average timings (default: `1`).
+- `--report <json_path>`: Optional path where a JSON summary report is written.
+- `--help`: Prints CLI usage information.
+
+Keep generated test files (`*.glue`, `general_manifest.json`, `*_report.json`) outside tracked source files or ignored via `.gitignore`.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

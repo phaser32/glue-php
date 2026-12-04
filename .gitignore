@@ -1,0 +1,26 @@
+# Composer dependencies and lockfile if library-only (keep composer.lock if desired)
+/vendor/
+
+# PHPUnit and testing artifacts
+/.phpunit.cache/
+/coverage/
+/clover.xml
+*.glue.tmp.*
+/test-output/
+
+# OS and IDE metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment & local logs
+.env
+.env.*
+!.env.example
+*.log
+
+
