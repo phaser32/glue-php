@@ -214,30 +214,50 @@ The Commit Footer is always the **final 32 bytes** of a `.glue` file (`FileSize 
 
 **Total: 32 bytes**
 
-### 6.2 Crash-Safe Write Protocol
+### 6.2 Crash-Safe Write Protocol (revision 1.0.2)
 
-Every mutating operation (`ADD`, `UPDATE`, `DELETE`) executes the following sequence under an exclusive file lock (`LOCK_EX`):
+> **Revision note (1.0.2).** Earlier drafts described a "copy-on-write" sequence in which the previous snapshot stayed intact until the header switch. That is not true of the layout: the new Key Store, Index and Free-Space Map (and records appended at the end of the Data Area) are written starting at the **same offset** as the previous ones, so a crash could destroy the last committed snapshot. Writers MUST use the rollback journal below. The on-disk layout of the container itself is unchanged.
 
-1. Mark the current Commit Footer `State Flag = DIRTY` (`0x0001`) and flush.
-2. Write the new Data Record (into a free block not referenced by the previous committed index, or appended at the end of the Data Area). For `DELETE` or `UPDATE`, keep the previous data intact until the new metadata is committed so a crash before step 7 leaves the previous snapshot intact.
-3. Write the updated Key Store starting at the new end of the Data Area.
-4. Write the updated Index Area immediately after the Key Store.
-5. Write the updated Free-Space Map immediately after the Index Area.
-6. Write a new Commit Footer with `State Flag = DIRTY` and `Index Checksum = FNV1A64(IndexBytes)`, then flush (`fflush` / `fsync`).
-7. Atomically overwrite the 64-byte Fixed Header at offset `0` with the new pointers and counters, then flush (`fflush` / `fsync`).
-8. Overwrite the Commit Footer `State Flag = CLEAN` (`0x0000`) and flush.
-9. Truncate any trailing bytes past `Footer End` and release `LOCK_EX`.
+Every mutating operation (`ADD`, `UPDATE`, `DELETE`, or a batch of them) executes under an exclusive file lock (`LOCK_EX`) held for the whole transaction:
+
+1. **Journal.** Read the Fixed Header and everything from `KeyStoreOffset` to the end of the file (the *tail*: Key Store, Index, Free-Space Map, Footer). Write them to the sidecar file `<container>.journal` (format in 6.4), `fsync` the journal file, then `fsync` the containing directory.
+2. Write new Data Records only into free blocks of the **last committed** Free-Space Map or at the end of the Data Area (`KeyStoreOffset`). Blocks released by `UPDATE`/`DELETE` during the transaction MUST NOT be allocated again before the commit, because the last committed index still references them.
+3. Write the new Key Store, Index, Free-Space Map and a `CLEAN` Commit Footer (`Index Checksum = FNV1A64(IndexBytes)`) starting at the new end of the Data Area, then overwrite the Fixed Header, then truncate the file to `Footer End`.
+4. `fsync` the container file once.
+5. Delete the journal and `fsync` the directory. **This is the commit point.**
+6. Optionally flag the released Data Records `DELETED` (cosmetic, best effort, not journaled).
+
+Atomicity does not depend on the order of steps 3–4: until step 5 completes, the journal is sufficient to restore the previous snapshot.
 
 ### 6.3 Automatic Recovery Protocol
 
 Upon `OPEN`:
 
+0. If `<container>.journal` exists, validate it (6.4). A valid journal means a transaction was interrupted: restore the saved header and tail, truncate the file to the saved size, `fsync`, delete the journal, `fsync` the directory, then continue. A torn/invalid journal was never completed (the container was not modified yet) and is simply deleted. A read-only open that finds a valid journal MUST fail with an error asking for a read-write open.
 1. Read and validate the 64-byte Fixed Header (Magic, Version, Header CRC32).
 2. Read the last 32 bytes (`FileSize - 32`) as the Commit Footer and validate `Footer Magic == "GLUEEND\x00"`.
 3. If `State Flag == CLEAN` (`0x0000`), verify `Index Checksum` matches the Index Area referenced by the Header and proceed normally.
 4. If `State Flag == DIRTY` (`0x0001`) or `Footer Magic` is invalid (interrupted write):
    * Read the Index Area at `header.indexOffset` (length `header.freeMapOffset - header.indexOffset`), which still reflects the last committed snapshot.
    * Recompute the end of the last committed Free-Space Map (`footerOffset`), truncate any uncommitted trailing data after `footerOffset + 32`, rewrite a valid `CLEAN` Commit Footer with the verified `Index Checksum`, and flush.
+
+### 6.4 Rollback Journal Format
+
+All integers little-endian.
+
+| Offset | Size | Field | Description |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | Magic | `"GLUEJRN1"` |
+| 8 | 4 | Version | `1` |
+| 12 | 8 | Original File Size | Size of the container before the transaction |
+| 20 | 8 | Tail Offset | Previous `KeyStoreOffset` |
+| 28 | 8 | Tail Length | `Original File Size - Tail Offset` |
+| 36 | 64 | Saved Header | Previous Fixed Header |
+| 100 | Tail Length | Saved Tail | Previous Key Store + Index + Free-Space Map + Footer |
+| 100+Tail | 4 | CRC32 | `crc32` of all preceding journal bytes |
+
+A journal belongs to the container file with the same name and must be kept alongside it.
+
 
 ---
 
@@ -296,7 +316,7 @@ Offset   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
 
 ## 10. Scalability & Concurrency Notes
 
-* **Concurrency**: Unlimited concurrent readers via shared locks (`LOCK_SH`); serialized writers via exclusive locks (`LOCK_EX`).
+* **Concurrency**: Unlimited concurrent readers via shared locks (`LOCK_SH`); serialized writers via exclusive locks (`LOCK_EX`) held for the entire transaction. Every commit rewrites Key Store, Index and Free-Space Map, so its cost is O(number of objects); group many mutations into one transaction. A reader keeps its index in memory and does not observe changes made after it opened the file.
 * **Memory Footprint**: Keeping compact index pointers in RAM allows handling 500,000+ objects within standard PHP shared-hosting memory limits (128–256 MB). For multi-million object datasets, shard across multiple `.glue` containers using a deterministic key prefix or hash ring.
 
 ---

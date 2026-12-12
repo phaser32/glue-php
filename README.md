@@ -8,7 +8,7 @@
 - **Zero Heavy Dependencies**: Requires only PHP `^8.1` with standard `ext-hash` (`fnv1a64`) and `ext-zlib` (`crc32`) — ideal for shared hosting, CLI tools, asset bundles, and embedded/local data stores.
 - **Random Access & Mutable Operations**: Supports adding, reading, updating, deleting, listing keys, checking existence, and safely extracting active entries without rewriting the whole archive on every change.
 - **Best-Fit Free-Space Map & Coalescing**: Reclaims space from deleted or shrunk records using best-fit allocation and merges adjacent free blocks to curb internal fragmentation.
-- **Copy-on-Write Index Commits & Crash Recovery**: Transitions the commit footer through `DIRTY` and `CLEAN` states with index and payload checksum verification, automatically recovering dirty state when opened in read-write mode.
+- **Journaled Atomic Commits & Crash Recovery**: Each `add`/`update`/`delete` saves the previous header and metadata to a short-lived `<file>.journal` (fsynced) before touching them and `fsync`s the container once at commit; an interrupted write is rolled back by the next read-write `open()`. Legacy `DIRTY` footers are still recovered. The journal format is shared with `glue-python`, so either library can recover a file the other left mid-write.
 - **Built-in MIME Type Registry & Auto-Detection**: Includes standard MIME mappings, signature-based content detection, and custom type registration.
 
 ## Why GLUE?
@@ -19,7 +19,7 @@
 | Direct indexed lookup | No (sequential scan) | Via central directory | Via SQL / B-tree | Yes (in-memory index from disk) |
 | Delete / Update without full archive rewrite | No | Poor / entry rewrite | Yes | Yes (free-space map + `optimize()`) |
 | External database / extra extensions | None | `ext-zip` / `zlib` | SQLite / DB engine | None (`ext-hash`, `ext-zlib`) |
-| Crash-safe footer state (`CLEAN` / `DIRTY`) | No | No | Engine-dependent | Yes |
+| Crash-safe commits (rollback journal) | No | No | Yes | Yes (v1.0.2+) |
 
 ## Requirements
 

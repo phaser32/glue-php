@@ -38,6 +38,9 @@ class GlueContainer
     public const MIN_SPLIT_BLOCK    = 48; // 40B record header + 8B minimum aligned slot
     public const MAX_KEY_LENGTH     = 65535;
 
+    public const JOURNAL_MAGIC  = 'GLUEJRN1';
+    public const JOURNAL_SUFFIX = '.journal';
+
     private string $filePath;
 
     /** @var resource|null */
@@ -75,6 +78,9 @@ class GlueContainer
      * @var array<int, array{offset: int, size: int}>
      */
     private array $freeMap = [];
+
+    /** Bytes of the rollback journal of the transaction in progress (kept for in-process rollback). */
+    private ?string $txnJournal = null;
 
     private function __construct(string $filePath, bool $readOnly)
     {
@@ -146,6 +152,7 @@ class GlueContainer
 
         $container = new self($filePath, false);
         $container->handle = $handle;
+        @unlink($filePath . self::JOURNAL_SUFFIX); // stale journal of an overwritten file
 
         if (!flock($handle, LOCK_EX)) {
             $container->close();
@@ -221,9 +228,7 @@ class GlueContainer
             $payloadChecksum = self::fnv1a64($payload);
             $keyHash = self::fnv1a64($key);
 
-            $prevFooterOffset = $this->freeMapOffset + (count($this->freeMap) * self::FREE_ENTRY_SIZE);
-            $this->setFooterState($prevFooterOffset, self::STATE_DIRTY, $now);
-            $this->flushSync();
+            $this->beginTxn();
 
             $newFreeMap = $this->freeMap;
             $dataOffset = $this->allocateBlock($newFreeMap, $totalNeeded);
@@ -254,6 +259,10 @@ class GlueContainer
             $this->keyStoreOffset = $newKeyStoreOffset;
             $this->index = $newIndex;
             $this->freeMap = $newFreeMap;
+            $this->commitTxn();
+        } catch (\Throwable $e) {
+            $this->rollbackCurrentTxn();
+            throw $e;
         } finally {
             flock($handle, LOCK_UN);
         }
@@ -344,9 +353,7 @@ class GlueContainer
             $payloadChecksum = self::fnv1a64($payload);
             $keyHash = self::fnv1a64($key);
 
-            $prevFooterOffset = $this->freeMapOffset + (count($this->freeMap) * self::FREE_ENTRY_SIZE);
-            $this->setFooterState($prevFooterOffset, self::STATE_DIRTY, $now);
-            $this->flushSync();
+            $this->beginTxn();
 
             $newFreeMap = $this->freeMap;
             $newDataOffset = $this->allocateBlock($newFreeMap, $totalNeeded);
@@ -380,14 +387,15 @@ class GlueContainer
 
             $this->commitSnapshot($newKeyStoreOffset, $newIndex, $newFreeMap, $newDeletedCount, $now);
 
-            // Mark previous record header as DELETED after snapshot is committed
-            $this->writeRecordStatusAt($oldBlockOffset, self::STATUS_DELETED);
-            $this->flushSync();
-
             $this->keyStoreOffset = $newKeyStoreOffset;
             $this->index = $newIndex;
             $this->freeMap = $newFreeMap;
             $this->deletedCount = $newDeletedCount;
+            $this->commitTxn();
+            $this->markDeleted([$oldBlockOffset]);
+        } catch (\Throwable $e) {
+            $this->rollbackCurrentTxn();
+            throw $e;
         } finally {
             flock($handle, LOCK_UN);
         }
@@ -417,9 +425,7 @@ class GlueContainer
             $blockOffset = $entry['dataOffset'];
             $blockSize = self::RECORD_HEADER_SIZE + $entry['allocatedSize'];
 
-            $prevFooterOffset = $this->freeMapOffset + (count($this->freeMap) * self::FREE_ENTRY_SIZE);
-            $this->setFooterState($prevFooterOffset, self::STATE_DIRTY, $now);
-            $this->flushSync();
+            $this->beginTxn();
 
             $newIndex = $this->index;
             unset($newIndex[$key]);
@@ -431,12 +437,14 @@ class GlueContainer
 
             $this->commitSnapshot($this->keyStoreOffset, $newIndex, $newFreeMap, $newDeletedCount, $now);
 
-            $this->writeRecordStatusAt($blockOffset, self::STATUS_DELETED);
-            $this->flushSync();
-
             $this->index = $newIndex;
             $this->freeMap = $newFreeMap;
             $this->deletedCount = $newDeletedCount;
+            $this->commitTxn();
+            $this->markDeleted([$blockOffset]);
+        } catch (\Throwable $e) {
+            $this->rollbackCurrentTxn();
+            throw $e;
         } finally {
             flock($handle, LOCK_UN);
         }
@@ -720,6 +728,7 @@ class GlueContainer
      */
     private function initializeFromDisk(): void
     {
+        $this->recoverJournal();
         $fileSize = $this->getFileSize();
         if ($fileSize < self::HEADER_SIZE + self::FOOTER_SIZE) {
             throw new GlueException('File is too small to be a valid GLUE v1 container.');
@@ -844,14 +853,13 @@ class GlueContainer
         int $newDeletedCount,
         int $timestamp
     ): void {
+        // Atomicity comes from the rollback journal published by beginTxn(), not from the write order.
         $keyPool = '';
         foreach ($newIndex as $key => $meta) {
             $meta['keyOffset'] = $newKeyStoreOffset + strlen($keyPool);
             $newIndex[$key] = $meta;
             $keyPool .= $key;
         }
-
-        $this->writeExactAt($newKeyStoreOffset, $keyPool);
 
         $newIndexOffset = $newKeyStoreOffset + strlen($keyPool);
         $indexBytes = '';
@@ -870,21 +878,16 @@ class GlueContainer
             );
         }
 
-        $this->writeExactAt($newIndexOffset, $indexBytes);
-
         $newFreeMapOffset = $newIndexOffset + strlen($indexBytes);
         $freeMapBytes = '';
         foreach ($newFreeMap as $block) {
             $freeMapBytes .= pack('PP', $block['offset'], $block['size']);
         }
 
-        $this->writeExactAt($newFreeMapOffset, $freeMapBytes);
-
         $footerOffset = $newFreeMapOffset + strlen($freeMapBytes);
-        $indexChecksum = self::fnv1a64($indexBytes);
-        $this->writeFooterAt($footerOffset, $indexChecksum, self::STATE_DIRTY, $timestamp);
-        $this->flushSync();
+        $footer = $this->packFooter(self::fnv1a64($indexBytes), self::STATE_CLEAN, $timestamp);
 
+        $this->writeExactAt($newKeyStoreOffset, $keyPool . $indexBytes . $freeMapBytes . $footer);
         $this->writeHeaderAt(
             0,
             self::HEADER_SIZE,
@@ -894,11 +897,6 @@ class GlueContainer
             count($newIndex),
             $newDeletedCount
         );
-        $this->flushSync();
-
-        $this->setFooterState($footerOffset, self::STATE_CLEAN, $timestamp);
-        $this->flushSync();
-
         ftruncate($this->assertHandle(), $footerOffset + self::FOOTER_SIZE);
         $this->flushSync();
 
@@ -908,6 +906,169 @@ class GlueContainer
         $this->deletedCount   = $newDeletedCount;
         $this->index          = $newIndex;
         $this->freeMap        = $newFreeMap;
+    }
+
+    // ------------------------------------------------------------------ rollback journal
+
+    private function journalPath(): string
+    {
+        return $this->filePath . self::JOURNAL_SUFFIX;
+    }
+
+    private function fsyncDir(): void
+    {
+        $dir = @fopen(dirname(realpath($this->filePath) ?: $this->filePath), 'rb');
+        if ($dir !== false) {
+            if (function_exists('fsync')) {
+                @fsync($dir);
+            }
+            @fclose($dir);
+        }
+    }
+
+    /** Durably creates the journal: write + fsync(file) + fsync(directory). */
+    private function journalPublish(string $data): void
+    {
+        $jf = @fopen($this->journalPath(), 'wb');
+        if ($jf === false) {
+            throw new GlueException('Unable to write the rollback journal.');
+        }
+        $ok = (fwrite($jf, $data) === strlen($data)) && fflush($jf)
+            && (!function_exists('fsync') || fsync($jf));
+        fclose($jf);
+        if (!$ok) {
+            throw new GlueException('Unable to write the rollback journal.');
+        }
+        $this->fsyncDir();
+    }
+
+    /** Removes the journal and makes the removal durable (this is the commit point). */
+    private function journalDiscard(): void
+    {
+        if (is_file($this->journalPath()) && !@unlink($this->journalPath())) {
+            throw new GlueException('Unable to remove the rollback journal.');
+        }
+        $this->fsyncDir();
+    }
+
+    /** Saves the last committed snapshot (header + everything from the Key Store on). */
+    private function beginTxn(): void
+    {
+        $handle = $this->assertHandle();
+        fflush($handle);
+        $fileSize = $this->getFileSize();
+        $tailOff = min($this->keyStoreOffset, $fileSize);
+        $header = $this->readExactAt(0, self::HEADER_SIZE);
+        $tail = $fileSize > $tailOff ? $this->readExactAt($tailOff, $fileSize - $tailOff) : '';
+        $body = pack('a8VPPP', self::JOURNAL_MAGIC, 1, $fileSize, $tailOff, strlen($tail)) . $header . $tail;
+        $data = $body . pack('V', crc32($body));
+        $this->journalPublish($data);
+        $this->txnJournal = $data;
+    }
+
+    /**
+     * @return array{0:int,1:int,2:string,3:string}|null [origSize, tailOff, header, tail] or null if torn/invalid
+     */
+    private function parseJournal(string $data): ?array
+    {
+        $head = 8 + 4 + 8 + 8 + 8;
+        if (strlen($data) < $head + self::HEADER_SIZE + 4) {
+            return null;
+        }
+        $h = unpack('a8magic/Vversion/PorigSize/PtailOff/PtailLen', $data);
+        if ($h === false || $h['magic'] !== self::JOURNAL_MAGIC || $h['version'] !== 1) {
+            return null;
+        }
+        if (strlen($data) !== $head + self::HEADER_SIZE + $h['tailLen'] + 4
+            || $h['tailOff'] + $h['tailLen'] !== $h['origSize']) {
+            return null;
+        }
+        $crc = unpack('Vcrc', substr($data, -4))['crc'];
+        if (crc32(substr($data, 0, -4)) !== $crc) {
+            return null;
+        }
+
+        return [
+            $h['origSize'],
+            $h['tailOff'],
+            substr($data, $head, self::HEADER_SIZE),
+            substr($data, $head + self::HEADER_SIZE, $h['tailLen']),
+        ];
+    }
+
+    /** @param array{0:int,1:int,2:string,3:string} $parsed */
+    private function applyJournal(array $parsed): void
+    {
+        [$origSize, $tailOff, $header, $tail] = $parsed;
+        $this->writeExactAt($tailOff, $tail);
+        $this->writeExactAt(0, $header);
+        ftruncate($this->assertHandle(), $origSize);
+        $this->flushSync();
+    }
+
+    private function rollbackCurrentTxn(): void
+    {
+        $data = $this->txnJournal;
+        $this->txnJournal = null;
+        if ($data === null) {
+            return;
+        }
+        try {
+            $parsed = $this->parseJournal($data);
+            if ($parsed !== null) {
+                $this->applyJournal($parsed);
+            }
+            $this->journalDiscard();
+        } catch (\Throwable $e) {
+            // the on-disk journal will be replayed by the next open()
+        }
+    }
+
+    /** Commit point: after this the new snapshot is the only truth. */
+    private function commitTxn(): void
+    {
+        $this->txnJournal = null;
+        $this->journalDiscard();
+    }
+
+    /** A surviving journal at open() means a transaction was interrupted: roll it back. */
+    private function recoverJournal(): void
+    {
+        $path = $this->journalPath();
+        if (!is_file($path)) {
+            return;
+        }
+        $data = @file_get_contents($path);
+        if ($data === false) {
+            throw new GlueException('Unable to read the rollback journal.');
+        }
+        $parsed = $this->parseJournal($data);
+        if ($this->readOnly) {
+            if ($parsed !== null) {
+                throw new GlueException(
+                    'A hot rollback journal exists (interrupted write). Open the container read-write once to recover it.'
+                );
+            }
+            return;
+        }
+        if ($parsed !== null) {
+            $this->applyJournal($parsed);
+        }
+        // An unparsable journal is a torn one: it was never completed, so the container was not touched.
+        $this->journalDiscard();
+    }
+
+    /** Cosmetic, best-effort: flags freed records as DELETED after the commit point. */
+    private function markDeleted(array $offsets): void
+    {
+        try {
+            foreach ($offsets as $off) {
+                $this->writeRecordStatusAt($off, self::STATUS_DELETED);
+            }
+            fflush($this->assertHandle());
+        } catch (GlueException $e) {
+            // harmless: the block is already in the committed Free-Space Map
+        }
     }
 
     /**
@@ -1383,6 +1544,9 @@ class GlueContainer
         $handle = $this->assertHandle();
         if (!fflush($handle)) {
             throw new GlueException('Failed flushing GLUE container buffers.');
+        }
+        if (function_exists('fsync') && !@fsync($handle)) {
+            throw new GlueException('Failed to fsync the GLUE container file.');
         }
     }
 }
