@@ -1,8 +1,8 @@
-# GLUE Binary Format Specification v1.0
+# GLUE Binary Format Specification v2.0 (and legacy v1.0)
 
 **Generic Logical Unified Entity**  
-**Version:** 1.0  
-**Date:** November 2026  
+**Version:** 2.0 (1.0 remains readable and writable; see Section 11)  
+**Date:** December 2026  
 **Status:** Final  
 
 ---
@@ -90,7 +90,7 @@ The Fixed Header occupies bytes `0..63` of every `.glue` file.
 | Offset | Size | Field | Type | Description | Initial Value |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 0–5 | 6 | Magic Bytes | `char[6]` | Format identifier: `"GLUE\x00\x01"` | `"GLUE\x00\x01"` |
-| 6–7 | 2 | Version | `uint16` | Format version (`0x0100` = v1.0) | `0x0100` |
+| 6–7 | 2 | Version | `uint16` | Format version (`0x0100` = v1.0, FNV-1a checksums; `0x0200` = v2.0, CRC32 checksums) | `0x0200` |
 | 8–11 | 4 | Flags | `uint32` | Configuration bitmask | `0x00000000` |
 | 12–19 | 8 | Data Area Start Offset | `uint64` | Offset where Data Area begins | `64` (`0x40`) |
 | 20–27 | 8 | KeyStore Offset | `uint64` | Offset where Key Store begins | `64` (`0x40`) |
@@ -105,7 +105,7 @@ The Fixed Header occupies bytes `0..63` of every `.glue` file.
 ### 3.2 Field Details
 
 * **Magic Bytes**: Fixed sequence `0x47 0x4C 0x55 0x45 0x00 0x01` (ASCII `"GLUE"` + null byte + major version hint).
-* **Version**: Encoded as `uint16 LE` (`0x0100` = v1.0). Readers must reject unsupported major versions.
+* **Version**: Encoded as `uint16 LE` (`0x0100` = v1.0, `0x0200` = v2.0). Readers must reject unsupported major versions. The magic bytes are identical in v1 and v2; the version field alone selects the checksum algorithm (Section 5.2.1).
 * **Flags**: Bitmask for extensions:
   * Bit 0 (`0x01`): Compression enabled (reserved for v2)
   * Bit 1 (`0x02`): Encryption enabled (reserved for v2)
@@ -126,7 +126,7 @@ Every object stored in the Data Area is preceded by a fixed **40-byte Record Hea
 | Offset | Size | Field | Type | Description | Example |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 0–3 | 4 | Record Magic | `char[4]` | Record identifier: `"REC1"` | `0x52 0x45 0x43 0x31` |
-| 4–11 | 8 | Key Hash | `uint64` | **FNV-1a 64-bit** hash of the UTF-8 Key | `0xA1B2C3D4E5F67890` |
+| 4–11 | 8 | Key Hash | `uint64` | **FNV-1a 64-bit** hash of the UTF-8 Key (in both v1 and v2) | `0xA1B2C3D4E5F67890` |
 | 12–19 | 8 | Payload Length | `uint64` | Exact payload size in bytes | `15342` |
 | 20–27 | 8 | Allocated Size | `uint64` | Payload size rounded up to multiple of 8 | `15344` |
 | 28–29 | 2 | Status | `uint16` | `0x0001` = ACTIVE, `0x0000` = DELETED | `0x0001` |
@@ -167,7 +167,7 @@ The Index Area consists of `Object Count` consecutive 64-byte entries:
 | 0–7 | 8 | Key Offset | `uint64` | Absolute file offset of the UTF-8 key in the Key Store |
 | 8–9 | 2 | Key Length | `uint16` | Byte length of the key string |
 | 10–11 | 2 | Status | `uint16` | `0x0001` = ACTIVE |
-| 12–19 | 8 | Checksum | `uint64` | **FNV-1a 64-bit** checksum of the payload data |
+| 12–19 | 8 | Checksum | `uint64` | Checksum of the payload data: **FNV-1a 64-bit** (v1) or **CRC32** zero-extended to 64 bits (v2) |
 | 20–27 | 8 | Data Offset | `uint64` | Absolute offset of the Record Header in the Data Area |
 | 28–35 | 8 | Payload Length | `uint64` | Exact size of the payload in bytes |
 | 36–43 | 8 | Allocated Size | `uint64` | Aligned payload size in bytes (excluding 40B header) |
@@ -178,7 +178,18 @@ The Index Area consists of `Object Count` consecutive 64-byte entries:
 
 **Total: 64 bytes per active object**
 
-GLUE v1 standardizes on **FNV-1a 64-bit** (`offset_basis = 0xcbf29ce484222325`, `prime = 0x100000001b3`) stored as `uint64 LE` (or native 64-bit unsigned integer). It is natively supported in C, Python, Rust, Go, and PHP (`hash('fnv1a64', ...)`), requires zero external libraries, and processes payloads in a single streaming pass without memory duplication.
+#### 5.2.1 Checksum algorithm by format version
+
+The payload checksum (Index Entry) and the Index Checksum (Commit Footer) use the algorithm selected by the header **Version**:
+
+| Format | Algorithm | Stored as |
+| :--- | :--- | :--- |
+| v1.x (`0x01xx`) | **FNV-1a 64-bit** (`offset_basis = 0xcbf29ce484222325`, `prime = 0x100000001b3`) | `uint64 LE` |
+| v2.x (`0x02xx`) | **CRC32** (IEEE 802.3, polynomial `0xEDB88320` reflected, i.e. zlib `crc32`) | `uint32` value zero-extended to `uint64 LE` |
+
+Rationale for v2: FNV-1a is inherently serial (each byte depends on the previous result) and runs at roughly 0.7 GB/s even in C, so it dominated read and write cost for payloads of a few KB and above. CRC32 is available in the standard library of Python (`zlib.crc32`) and PHP (`crc32()`), needs no native extension, and runs at memory-bandwidth speed on current CPUs. CRC32 detects accidental corruption (any burst up to 32 bits, all odd numbers of bit flips with the usual polynomial properties), but it is not a cryptographic hash: it does not protect against deliberate tampering.
+
+The **Key Hash** in Record Headers is FNV-1a 64-bit in **both** versions (keys are short and the value is only a hint during index rebuilds). The Header, Record Header and Journal CRC32 fields are CRC32 in both versions.
 
 ### 5.3 Free-Space Map Entry (16 bytes, fixed)
 
@@ -205,7 +216,7 @@ The Commit Footer is always the **final 32 bytes** of a `.glue` file (`FileSize 
 
 | Offset | Size | Field | Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| 0–7 | 8 | Index Checksum | `uint64` | **FNV-1a 64-bit** checksum of the entire Index Area bytes |
+| 0–7 | 8 | Index Checksum | `uint64` | Checksum of the entire Index Area bytes (FNV-1a 64-bit in v1, zero-extended CRC32 in v2; Section 5.2.1) |
 | 8–9 | 2 | State Flag | `uint16` | `0x0000` = CLEAN, `0x0001` = DIRTY |
 | 10–11 | 2 | Reserved | `uint16` | Reserved (`0x0000`) |
 | 12–15 | 4 | Reserved | `uint32` | Reserved (`0x00000000`) |
@@ -222,7 +233,7 @@ Every mutating operation (`ADD`, `UPDATE`, `DELETE`, or a batch of them) execute
 
 1. **Journal.** Read the Fixed Header and everything from `KeyStoreOffset` to the end of the file (the *tail*: Key Store, Index, Free-Space Map, Footer). Write them to the sidecar file `<container>.journal` (format in 6.4), `fsync` the journal file, then `fsync` the containing directory.
 2. Write new Data Records only into free blocks of the **last committed** Free-Space Map or at the end of the Data Area (`KeyStoreOffset`). Blocks released by `UPDATE`/`DELETE` during the transaction MUST NOT be allocated again before the commit, because the last committed index still references them.
-3. Write the new Key Store, Index, Free-Space Map and a `CLEAN` Commit Footer (`Index Checksum = FNV1A64(IndexBytes)`) starting at the new end of the Data Area, then overwrite the Fixed Header, then truncate the file to `Footer End`.
+3. Write the new Key Store, Index, Free-Space Map and a `CLEAN` Commit Footer (`Index Checksum = Checksum(IndexBytes)` per Section 5.2.1) starting at the new end of the Data Area, then overwrite the Fixed Header, then truncate the file to `Footer End`.
 4. `fsync` the container file once.
 5. Delete the journal and `fsync` the directory. **This is the commit point.**
 6. Optionally flag the released Data Records `DELETED` (cosmetic, best effort, not journaled).
@@ -270,7 +281,9 @@ A journal belongs to the container file with the same name and must be kept alon
 3. Stream each `ACTIVE` record sequentially from the source container into the temporary container (8-byte aligned, contiguous, zero holes).
 4. Write the compacted Key Store, compacted Index Area, empty Free-Space Map (`0` entries), and `CLEAN` Commit Footer.
 5. Update the temporary file's 64-byte Header (`Deleted Count = 0`) and flush to disk (`fflush` / `fsync`).
-6. Close handles as required by the OS and atomically replace the original file (`rename(temp, original)`).
+6. Close handles as required by the OS, atomically replace the original file (`rename(temp, original)`) and `fsync` the containing directory so the rename itself is durable.
+
+`OPTIMIZE` keeps the file's format version. With the upgrade option it writes a v2 file instead, verifying each payload against its old checksum before stamping the new one (Section 11). Space requirement: the compacted copy is written next to the original, so the filesystem needs free space of about the size of the live data until the replace completes.
 
 ---
 
@@ -310,7 +323,8 @@ Offset   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
 ```
 
 * `0x00..0x3F` (64B): Fixed Header (`DataStart = 0x40`, `KeyStoreOffset = 0x40`, `IndexOffset = 0x40`, `FreeMapOffset = 0x40`, `ObjectCount = 0`, `DeletedCount = 0`, `HeaderCRC32`).
-* `0x40..0x5F` (32B): Commit Footer (`IndexChecksum = FNV1A64("") = 0xCBF29CE484222325` in LE, `StateFlag = 0x0000 CLEAN`, `Timestamp`, `"GLUEEND\x00"`).
+* `0x40..0x5F` (32B): Commit Footer (`IndexChecksum = FNV1A64("") = 0xCBF29CE484222325` in LE for v1; `CRC32("") = 0` for v2; `StateFlag = 0x0000 CLEAN`, `Timestamp`, `"GLUEEND\x00"`).
+* The dump above is a **v1.0** file. A v2.0 empty file differs only in the Version bytes (`00 02`, offsets `0x06..0x07`), in the Header CRC32, and in the footer's `IndexChecksum`, which is all zeros.
 
 ---
 
@@ -321,6 +335,29 @@ Offset   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
 
 ---
 
-## 11. License
+## 11. Format Versions and Migration
+
+* **Layout**: v1 and v2 share the same binary layout, record structure, journal and recovery rules. They differ only in the checksum algorithm (Section 5.2.1), selected by the header Version.
+* **Readers**: A v2-capable library must read both v1.x and v2.x files. A v1-only library must refuse a v2 file with a clear error (`Unsupported GLUE major version: 2`), because it would otherwise report false checksum errors or, worse, append records with a different algorithm.
+* **Writers**: A library keeps writing a file with the algorithm of the file's own Version; algorithms are never mixed inside one file. New files are created as v2 by default; creating a v1 file must be requested explicitly.
+* **Conversion**: `optimize(upgrade)` rewrites the file as v2. While copying, every payload is verified against its **old** checksum before the new one is computed; any mismatch aborts the conversion and leaves the original file untouched. Conversion is never implicit, because the resulting file is no longer readable by v1-only libraries.
+* **Recovery**: The rollback journal (Section 6.4) stores the raw header and tail of the file, so it works unchanged for both versions, and a journal written by one language implementation is recovered by the other.
+
+### 11.1 Reader validation (damaged or untrusted files)
+
+A reader MUST validate the following before using any offset or length taken from the file, and MUST reject a violation with a format error (never with an unrelated runtime error, an unbounded allocation or a seek/write far beyond the end of the file). All values are unsigned 64-bit: implementations with signed integers MUST treat values `>= 2^63` as invalid.
+
+1. **Header**: `64 <= Data Area Start <= Key Store Offset <= Index Offset <= Free-Space Map Offset <= file size`.
+2. **Index entries**: the key lies inside `[Key Store Offset, Index Offset)`; for an active entry, `Data Offset >= Data Area Start`, `Payload Length <= Allocated Size` and `Data Offset + 40 + Allocated Size <= Key Store Offset`. Keys are UTF-8.
+3. **Free-Space Map**: every block has a non-zero size and lies inside `[Data Area Start, Key Store Offset)`.
+4. **Writers only**: active records and free blocks MUST NOT overlap each other (a writer allocates from the Free-Space Map, so an overlap would overwrite live data).
+
+Checksums (Section 5.2.1) detect accidental corruption only; they are not a defence against a deliberately crafted file, which is why the structural checks above are required in addition.
+
+---
+
+## 12. License
 
 Released under the **MIT License**.
+
+---

@@ -18,7 +18,8 @@ class GlueContainer
     public const MAGIC_RECORD = 'REC1';
     public const MAGIC_FOOTER = "GLUEEND\x00";
 
-    public const VERSION_1_0 = 0x0100;
+    public const VERSION_1_0 = 0x0100; // checksums: FNV-1a 64-bit (payload + index)
+    public const VERSION_2_0 = 0x0200; // same layout as 1.0; checksums: CRC32 (zero-extended to 64 bit)
 
     public const FLAG_COMPRESSED = 0x01;
     public const FLAG_ENCRYPTED  = 0x02;
@@ -48,6 +49,7 @@ class GlueContainer
 
     private bool $readOnly = false;
     private int $flags = 0;
+    private int $version = self::VERSION_2_0;
     private int $dataAreaStart = self::HEADER_SIZE;
     private int $keyStoreOffset = self::HEADER_SIZE;
     private int $indexOffset = self::HEADER_SIZE;
@@ -137,10 +139,20 @@ class GlueContainer
     /**
      * Creates a new empty .glue container file (96 bytes: 64B header + 32B clean footer).
      *
+     * $formatVersion 2 (default) uses CRC32 checksums (fast, built into PHP); 1 creates a legacy 1.0
+     * file with FNV-1a 64-bit checksums that 1.x libraries can still open.
+     *
      * @throws GlueException
      */
-    public static function create(string $filePath, int $flags = 0, bool $overwrite = false): self
-    {
+    public static function create(
+        string $filePath,
+        int $flags = 0,
+        bool $overwrite = false,
+        int $formatVersion = 2
+    ): self {
+        if ($formatVersion !== 1 && $formatVersion !== 2) {
+            throw new GlueException("Unsupported formatVersion: {$formatVersion} (use 1 or 2)");
+        }
         if (file_exists($filePath) && !$overwrite) {
             throw new GlueException("GLUE container already exists: {$filePath}");
         }
@@ -164,6 +176,7 @@ class GlueContainer
             rewind($handle);
 
             $container->flags = $flags & ~self::FLAG_READ_ONLY;
+            $container->version = $formatVersion === 2 ? self::VERSION_2_0 : self::VERSION_1_0;
             $container->dataAreaStart = self::HEADER_SIZE;
             $container->keyStoreOffset = self::HEADER_SIZE;
             $container->indexOffset = self::HEADER_SIZE;
@@ -173,7 +186,7 @@ class GlueContainer
             $container->freeMap = [];
 
             $now = time();
-            $indexChecksum = self::fnv1a64('');
+            $indexChecksum = $container->checksum('');
 
             $container->writeFooterAt(self::HEADER_SIZE, $indexChecksum, self::STATE_CLEAN, $now);
             $container->writeHeader(0, 0);
@@ -225,7 +238,7 @@ class GlueContainer
             $payloadLen = strlen($payload);
             $allocSize = self::align8($payloadLen);
             $totalNeeded = self::RECORD_HEADER_SIZE + $allocSize;
-            $payloadChecksum = self::fnv1a64($payload);
+            $payloadChecksum = $this->checksum($payload);
             $keyHash = self::fnv1a64($key);
 
             $this->beginTxn();
@@ -305,7 +318,7 @@ class GlueContainer
                 : '';
 
             if ($verifyChecksum) {
-                $actualChecksum = self::fnv1a64($data);
+                $actualChecksum = $this->checksum($data);
                 if ($actualChecksum !== $entry['checksum']) {
                     throw new GlueException("Payload checksum mismatch for key '{$key}'.");
                 }
@@ -350,7 +363,7 @@ class GlueContainer
             $payloadLen = strlen($payload);
             $allocSize = self::align8($payloadLen);
             $totalNeeded = self::RECORD_HEADER_SIZE + $allocSize;
-            $payloadChecksum = self::fnv1a64($payload);
+            $payloadChecksum = $this->checksum($payload);
             $keyHash = self::fnv1a64($key);
 
             $this->beginTxn();
@@ -516,9 +529,14 @@ class GlueContainer
      *
      * @throws GlueException
      */
-    public function optimize(): void
+    public function optimize(bool $upgrade = false): void
     {
         $this->assertWritable();
+
+        // $upgrade = true converts a format 1.x file to 2.0 (CRC32 checksums recomputed from the payload).
+        // The result cannot be opened by 1.x libraries, so the conversion is never implicit.
+        $targetVersion = $upgrade ? self::VERSION_2_0 : $this->version;
+        $convert = $targetVersion !== $this->version;
 
         $handle = $this->assertHandle();
         if (!flock($handle, LOCK_EX)) {
@@ -567,11 +585,21 @@ class GlueContainer
                 $keyOffsetInPool = strlen($keyPool);
                 $keyPool .= $key;
 
+                if ($convert) {
+                    // verify against the OLD checksum before re-stamping with the new one
+                    if ($this->checksum($payload) !== $entry['checksum']) {
+                        throw new GlueException("Payload checksum mismatch for key '{$key}' during conversion.");
+                    }
+                    $newChecksum = self::checksumFor($targetVersion, $payload);
+                } else {
+                    $newChecksum = $entry['checksum'];
+                }
+
                 $compactedIndex[$key] = [
                     'keyOffset'     => $keyOffsetInPool,
                     'keyLength'     => strlen($key),
                     'status'        => self::STATUS_ACTIVE,
-                    'checksum'      => $entry['checksum'],
+                    'checksum'      => $newChecksum,
                     'dataOffset'    => $cursor,
                     'payloadLength' => $entry['payloadLength'],
                     'allocatedSize' => $allocSize,
@@ -608,7 +636,7 @@ class GlueContainer
             $this->writeExactToHandle($tmpHandle, $newIndexOffset, $indexBytes);
 
             $newFreeMapOffset = $newIndexOffset + strlen($indexBytes);
-            $indexChecksum = self::fnv1a64($indexBytes);
+            $indexChecksum = self::checksumFor($targetVersion, $indexBytes);
 
             $footerBytes = $this->packFooter($indexChecksum, self::STATE_CLEAN, $now);
             $this->writeExactToHandle($tmpHandle, $newFreeMapOffset, $footerBytes);
@@ -619,13 +647,18 @@ class GlueContainer
                 $newIndexOffset,
                 $newFreeMapOffset,
                 count($compactedIndex),
-                0
+                0,
+                $targetVersion
             );
             $this->writeExactToHandle($tmpHandle, 0, $headerBytes);
 
             fflush($tmpHandle);
             ftruncate($tmpHandle, $newFreeMapOffset + self::FOOTER_SIZE);
             fflush($tmpHandle);
+            // the compacted copy must be on disk BEFORE it replaces the original
+            if (function_exists('fsync') && !@fsync($tmpHandle)) {
+                throw new GlueException('Failed to fsync the compacted container.');
+            }
             fclose($tmpHandle);
             $tmpHandle = null;
 
@@ -637,12 +670,15 @@ class GlueContainer
                 throw new GlueException("Atomic rename failed from {$tmpPath} to {$this->filePath}");
             }
 
+            $this->fsyncDir();
+
             $reopened = @fopen($this->filePath, 'c+b');
             if ($reopened === false) {
                 throw new GlueException("Unable to reopen compacted container: {$this->filePath}");
             }
 
             $this->handle = $reopened;
+            $this->version = $targetVersion;
             $this->dataAreaStart = self::HEADER_SIZE;
             $this->keyStoreOffset = $newKeyStoreOffset;
             $this->indexOffset = $newIndexOffset;
@@ -742,7 +778,7 @@ class GlueContainer
         }
 
         $majorVersion = ($header['version'] >> 8) & 0xFF;
-        if ($majorVersion !== 1) {
+        if ($majorVersion !== 1 && $majorVersion !== 2) {
             throw new GlueException('Unsupported GLUE major version: ' . $majorVersion);
         }
 
@@ -751,12 +787,14 @@ class GlueContainer
             throw new GlueException('GLUE header CRC32 mismatch.');
         }
 
+        $this->version = (int) $header['version'];
         $this->flags = $header['flags'];
         $this->dataAreaStart = $header['dataAreaStart'];
         $this->keyStoreOffset = $header['keyStoreOffset'];
         $this->indexOffset = $header['indexOffset'];
         $this->freeMapOffset = $header['freeMapOffset'];
         $this->deletedCount = $header['deletedCount'];
+        $this->validateLayout($fileSize);
 
         $footer = $this->readFooterAt($fileSize - self::FOOTER_SIZE);
         $footerValid = ($footer['magic'] === self::MAGIC_FOOTER);
@@ -770,6 +808,28 @@ class GlueContainer
     }
 
     /**
+     * Rejects headers whose region offsets are out of order or outside the file (PHP integers are signed,
+     * so 64-bit values >= 2^63 arrive negative and fail the ordering test as well).
+     *
+     * Everything read or written later is derived from these offsets, so a damaged or hostile file
+     * must fail here with a GlueException instead of causing huge seeks, allocations or sparse growth.
+     *
+     * @throws GlueException
+     */
+    private function validateLayout(int $fileSize): void
+    {
+        if (
+            !(self::HEADER_SIZE <= $this->dataAreaStart
+                && $this->dataAreaStart <= $this->keyStoreOffset
+                && $this->keyStoreOffset <= $this->indexOffset
+                && $this->indexOffset <= $this->freeMapOffset
+                && $this->freeMapOffset <= $fileSize)
+        ) {
+            throw new GlueException('Corrupt GLUE header: region offsets are inconsistent with the file size.');
+        }
+    }
+
+    /**
      * Restores the last committed snapshot referenced by the Fixed Header.
      *
      * @param array<string, int|string> $header
@@ -779,7 +839,7 @@ class GlueContainer
     {
         $indexLen = max(0, $header['freeMapOffset'] - $header['indexOffset']);
         $indexBytes = $indexLen > 0 ? $this->readExactAt($header['indexOffset'], $indexLen) : '';
-        $indexChecksum = self::fnv1a64($indexBytes);
+        $indexChecksum = $this->checksum($indexBytes);
 
         $freeMapBytes = $this->readFreeMapBytesFromDisk($header['freeMapOffset']);
         $recoveredFooterOffset = $header['freeMapOffset'] + strlen($freeMapBytes);
@@ -802,7 +862,7 @@ class GlueContainer
         }
 
         $indexBytes = $indexSize > 0 ? $this->readExactAt($this->indexOffset, $indexSize) : '';
-        if ($expectedIndexChecksum !== null && self::fnv1a64($indexBytes) !== $expectedIndexChecksum) {
+        if ($expectedIndexChecksum !== null && $this->checksum($indexBytes) !== $expectedIndexChecksum) {
             throw new GlueException('Index checksum mismatch against Commit Footer.');
         }
 
@@ -815,6 +875,25 @@ class GlueContainer
             );
             if ($entry === false) {
                 throw new GlueException('Failed unpacking index entry.');
+            }
+
+            if (
+                $entry['keyLength'] > 0
+                && !($this->keyStoreOffset <= $entry['keyOffset']
+                    && $entry['keyOffset'] <= $this->indexOffset
+                    && $entry['keyLength'] <= $this->indexOffset - $entry['keyOffset'])
+            ) {
+                throw new GlueException('Corrupt index entry: key lies outside the Key Store.');
+            }
+            if (
+                $entry['status'] === self::STATUS_ACTIVE
+                && !($this->dataAreaStart <= $entry['dataOffset']
+                    && $entry['dataOffset'] <= $this->keyStoreOffset
+                    && $entry['payloadLength'] >= 0
+                    && $entry['payloadLength'] <= $entry['allocatedSize']
+                    && $entry['allocatedSize'] <= $this->keyStoreOffset - $entry['dataOffset'] - self::RECORD_HEADER_SIZE)
+            ) {
+                throw new GlueException('Corrupt index entry: record lies outside the data area.');
             }
 
             $key = $entry['keyLength'] > 0
@@ -835,8 +914,40 @@ class GlueContainer
             ];
         }
 
+        $freeMap = $this->parseFreeMap($this->readFreeMapBytesFromDisk($this->freeMapOffset));
+        if (!$this->readOnly) {
+            $this->checkNoOverlap($loadedIndex, $freeMap);
+        }
         $this->index = $loadedIndex;
-        $this->freeMap = $this->parseFreeMap($this->readFreeMapBytesFromDisk($this->freeMapOffset));
+        $this->freeMap = $freeMap;
+    }
+
+    /**
+     * A writer allocates from the free map, so overlapping blocks would overwrite live data.
+     *
+     * @param array<string, array<string, int>> $index
+     * @param array<int, array{offset: int, size: int}> $freeMap
+     * @throws GlueException
+     */
+    private function checkNoOverlap(array $index, array $freeMap): void
+    {
+        $spans = [];
+        foreach ($index as $meta) {
+            if ($meta['status'] === self::STATUS_ACTIVE) {
+                $spans[] = [$meta['dataOffset'], $meta['dataOffset'] + self::RECORD_HEADER_SIZE + $meta['allocatedSize']];
+            }
+        }
+        foreach ($freeMap as $block) {
+            $spans[] = [$block['offset'], $block['offset'] + $block['size']];
+        }
+        usort($spans, static fn(array $a, array $b): int => $a[0] <=> $b[0]);
+        $previousEnd = 0;
+        foreach ($spans as [$start, $end]) {
+            if ($start < $previousEnd) {
+                throw new GlueException('Corrupt container: overlapping records or free blocks.');
+            }
+            $previousEnd = $end;
+        }
     }
 
     /**
@@ -885,7 +996,7 @@ class GlueContainer
         }
 
         $footerOffset = $newFreeMapOffset + strlen($freeMapBytes);
-        $footer = $this->packFooter(self::fnv1a64($indexBytes), self::STATE_CLEAN, $timestamp);
+        $footer = $this->packFooter($this->checksum($indexBytes), self::STATE_CLEAN, $timestamp);
 
         $this->writeExactAt($newKeyStoreOffset, $keyPool . $indexBytes . $freeMapBytes . $footer);
         $this->writeHeaderAt(
@@ -1150,7 +1261,15 @@ class GlueContainer
 
         for ($offset = 0; $offset + self::FREE_ENTRY_SIZE <= $len; $offset += self::FREE_ENTRY_SIZE) {
             $entry = unpack('PblockOffset/PblockSize', substr($bytes, $offset, self::FREE_ENTRY_SIZE));
-            if ($entry !== false && $entry['blockSize'] > 0) {
+            if ($entry !== false && $entry['blockSize'] !== 0) {
+                if (
+                    !($entry['blockSize'] > 0
+                        && $this->dataAreaStart <= $entry['blockOffset']
+                        && $entry['blockOffset'] <= $this->keyStoreOffset
+                        && $entry['blockSize'] <= $this->keyStoreOffset - $entry['blockOffset'])
+                ) {
+                    throw new GlueException('Corrupt Free-Space Map: block lies outside the data area.');
+                }
                 $blocks[] = [
                     'offset' => $entry['blockOffset'],
                     'size'   => $entry['blockSize'],
@@ -1287,12 +1406,13 @@ class GlueContainer
         int $indexOffset,
         int $freeMapOffset,
         int $objectCount,
-        int $deletedCount
+        int $deletedCount,
+        ?int $version = null
     ): string {
         $prefix = pack(
             'a6vVPPPPPP',
             self::MAGIC_HEADER,
-            self::VERSION_1_0,
+            $version ?? $this->version,
             $this->flags,
             $dataAreaStart,
             $keyStoreOffset,
@@ -1434,6 +1554,21 @@ class GlueContainer
     }
 
     /**
+     * Payload/index checksum of this file: CRC32 for format 2.x, FNV-1a 64 for 1.x.
+     * The value is stored in the 64-bit checksum fields (CRC32 is zero-extended). The key hash in
+     * record headers stays FNV-1a 64 in both versions.
+     */
+    private function checksum(string $data): int
+    {
+        return self::checksumFor($this->version, $data);
+    }
+
+    private static function checksumFor(int $version, string $data): int
+    {
+        return (($version >> 8) & 0xFF) >= 2 ? crc32($data) : self::fnv1a64($data);
+    }
+
+    /**
      * @throws GlueException
      */
     private function assertWritable(): void
@@ -1487,6 +1622,9 @@ class GlueContainer
     private function readExactAt(int $offset, int $length): string
     {
         $handle = $this->assertHandle();
+        if ($offset < 0 || $length < 0) {
+            throw new GlueException("Invalid read request (offset={$offset}, length={$length}).");
+        }
         if (fseek($handle, $offset, SEEK_SET) !== 0) {
             throw new GlueException("Failed seeking to offset {$offset}.");
         }
@@ -1495,7 +1633,8 @@ class GlueContainer
         $remaining = $length;
 
         while ($remaining > 0) {
-            $chunk = fread($handle, $remaining);
+            // bounded chunks: a hostile length must hit EOF, not allocate that many bytes up front
+            $chunk = fread($handle, min($remaining, 1048576));
             if ($chunk === false || $chunk === '') {
                 throw new GlueException("Unexpected EOF while reading {$length} bytes at offset {$offset}.");
             }
@@ -1520,6 +1659,9 @@ class GlueContainer
      */
     private function writeExactToHandle($handle, int $offset, string $data): void
     {
+        if ($offset < 0) {
+            throw new GlueException("Invalid write offset {$offset}.");
+        }
         if (fseek($handle, $offset, SEEK_SET) !== 0) {
             throw new GlueException("Failed seeking to offset {$offset} for write.");
         }

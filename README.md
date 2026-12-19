@@ -5,7 +5,7 @@
 ## Key Features
 
 - **Single-File Binary Container (`.glue`)**: Stores metadata, 8-byte aligned records, keys, index entries, free-space tracking, and a commit footer inside a single portable file.
-- **Zero Heavy Dependencies**: Requires only PHP `^8.1` with standard `ext-hash` (`fnv1a64`) and `ext-zlib` (`crc32`) — ideal for shared hosting, CLI tools, asset bundles, and embedded/local data stores.
+- **Zero Heavy Dependencies**: Requires only PHP `^8.1` with standard `ext-hash` (`fnv1a64`, used for key hashes and legacy 1.0 files) and `ext-zlib` (`crc32`, used for the format 2.0 checksums) — ideal for shared hosting, CLI tools, asset bundles, and embedded/local data stores.
 - **Random Access & Mutable Operations**: Supports adding, reading, updating, deleting, listing keys, checking existence, and safely extracting active entries without rewriting the whole archive on every change.
 - **Best-Fit Free-Space Map & Coalescing**: Reclaims space from deleted or shrunk records using best-fit allocation and merges adjacent free blocks to curb internal fragmentation.
 - **Journaled Atomic Commits & Crash Recovery**: Each `add`/`update`/`delete` saves the previous header and metadata to a short-lived `<file>.journal` (fsynced) before touching them and `fsync`s the container once at commit; an interrupted write is rolled back by the next read-write `open()`. Legacy `DIRTY` footers are still recovered. The journal format is shared with `glue-python`, so either library can recover a file the other left mid-write.
@@ -65,7 +65,7 @@ $container = GlueContainer::create($containerPath);
 $container->add('config/app.json', json_encode(['env' => 'production']), MimeTypes::APPLICATION_JSON);
 $container->add('images/avatar.png', $pngBinaryBytes);
 
-// Read an object with FNV-1a 64-bit checksum verification
+// Read an object with checksum verification (CRC32 in format 2.0)
 $entry = $container->read('config/app.json', true);
 echo $entry['data'];
 
@@ -86,6 +86,16 @@ $container->extract(__DIR__ . '/extracted');
 
 $container->close();
 ```
+
+## Format Versions (1.0 and 2.0)
+
+New files are created as **format 2.0** (CRC32 checksums, same binary layout as 1.0; see `docs/SPECIFICATION.md`, sections 5.2.1 and 11). Format 1.0 files are still read and written, each with its own algorithm.
+
+* Files created by this version are **refused by 1.0.x libraries** with `Unsupported GLUE major version: 2`. To keep producing legacy files: `GlueContainer::create($path, 0, false, 1)`.
+* To convert an old file while compacting it: `$container->optimize(true);`. Every payload is verified against its old checksum first; on a mismatch the conversion aborts and the original file is untouched.
+* Reader hardening: damaged or hostile files are rejected with `GlueException` (region offsets, index entries, free-map blocks and, for writers, overlaps are validated before use). A fuzzer over 38,000 damaged files found sparse file growth on writable open in the previous code; it is fixed and covered by `tests/ReaderRobustnessTest.php`.
+* Integrity scope: CRC32 (and FNV-1a in 1.0 files) detects accidental corruption only; it is not tamper-proof. For tamper evidence, sign or hash the file externally.
+* `optimize()` now also `fsync`s the compacted copy before the atomic rename and the directory afterwards.
 
 ## Binary Layout Overview
 
